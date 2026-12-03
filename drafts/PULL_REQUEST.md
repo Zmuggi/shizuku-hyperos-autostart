@@ -27,7 +27,7 @@ This PR
 Tested on the device: restart after crash (2 s), start after Wi-Fi off/on via callback (4 s),
 start in a local key network (2 s), start with wireless debugging initially off (3 s).
 
-Background, logs and device tests: [shizuku-hyperos-autostart](https://github.com/Zmuggi/shizuku-hyperos-autostart) · [XDA thread](https://xdaforums.com/t/DEIN-THREAD).
+Background, logs and device tests: [shizuku-hyperos-autostart](https://github.com/Zmuggi/shizuku-hyperos-autostart) · [XDA thread](https://xdaforums.com/t/guide-xiaomi-15t-pro-hyperos-3-android-17-shizuku-that-survives-reboots-no-more-5g-but-no-internet-and-a-few-more-fixes-no-root.4811338/).
 
 Thanks for Shizuku! Happy to split this into smaller PRs (e.g. 1: job + retry, 2: allowlist, 3: switch-off option) or to
 rename strings/keys to match the project's conventions.
