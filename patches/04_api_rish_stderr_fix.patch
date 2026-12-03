@@ -1,0 +1,26 @@
+From d6dae8836a9bcd014a1cf6bf3bf0210b623ae700 Mon Sep 17 00:00:00 2001
+From: Asem Wardak <asemptote@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 06:25:59 -0500
+Subject: [PATCH 1/2] rish: pass the stderr fd to start(), not stdout again
+
+(cherry picked from commit 6d8ff5b9bd63f37819cb658ff1d75309eaa2cd78)
+---
+ rish/src/main/java/rikka/rish/RishTerminal.java | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/rish/src/main/java/rikka/rish/RishTerminal.java b/rish/src/main/java/rikka/rish/RishTerminal.java
+index b8a601d..3a6c26b 100644
+--- a/rish/src/main/java/rikka/rish/RishTerminal.java
++++ b/rish/src/main/java/rikka/rish/RishTerminal.java
+@@ -87,7 +87,7 @@ public class RishTerminal {
+     public void start() {
+         Log.d(TAG, "start");
+ 
+-        ttyFd = start(tty, getFd(stdin, 1), getFd(stdout, 0), getFd(stdout, 0));
++        ttyFd = start(tty, getFd(stdin, 1), getFd(stdout, 0), getFd(stderr, 0));
+ 
+         if (ttyFd != -1) {
+             new Thread(() -> {
+-- 
+2.56.1.windows.1
+

@@ -1,0 +1,173 @@
+From d43632a0d7cd3919ccf99151032a7264a912e1e3 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Tue, 1 Dec 2026 17:50:07 +0100
+Subject: [PATCH] server-shared: fix user service start on
+ HyperOS/MediaTek/Android 17 (mBoundApplication NPE) + package-context
+ fallback
+
+---
+ .../rikka/shizuku/server/UserService.java     | 118 ++++++++++++++++--
+ 1 file changed, 110 insertions(+), 8 deletions(-)
+
+diff --git a/server-shared/src/main/java/rikka/shizuku/server/UserService.java b/server-shared/src/main/java/rikka/shizuku/server/UserService.java
+index 2c0e8be..713542a 100644
+--- a/server-shared/src/main/java/rikka/shizuku/server/UserService.java
++++ b/server-shared/src/main/java/rikka/shizuku/server/UserService.java
+@@ -5,6 +5,7 @@ import android.app.Application;
+ import android.app.Instrumentation;
+ import android.content.Context;
+ import android.content.ContextHidden;
++import android.content.pm.ApplicationInfo;
+ import android.ddm.DdmHandleAppName;
+ import android.os.Build;
+ import android.os.IBinder;
+@@ -61,7 +62,8 @@ public class UserService {
+             ActivityThread activityThread = ActivityThread.systemMain();
+             Context systemContext = activityThread.getSystemContext();
+ 
+-            DdmHandleAppName.setAppName(name != null ? name : pkg + ":user_service", userId);
++            String processName = name != null ? name : readOwnProcessName(pkg + ":user_service");
++            DdmHandleAppName.setAppName(processName, userId);
+ 
+             //noinspection InstantiationOfUtilityClass
+             UserHandle userHandle = Refine.unsafeCast(
+@@ -72,13 +74,32 @@ public class UserService {
+             Field mPackageInfo = context.getClass().getDeclaredField("mPackageInfo");
+             mPackageInfo.setAccessible(true);
+             Object loadedApk = mPackageInfo.get(context);
+-            Method makeApplication = loadedApk.getClass().getDeclaredMethod("makeApplication", boolean.class, Instrumentation.class);
+-            Application application = (Application) makeApplication.invoke(loadedApk, true, null);
+-            Field mInitialApplication = activityThread.getClass().getDeclaredField("mInitialApplication");
+-            mInitialApplication.setAccessible(true);
+-            mInitialApplication.set(activityThread, application);
+ 
+-            ClassLoader classLoader = application.getClassLoader();
++            // FIX (HyperOS / MediaTek / Android 16+17): ActivityThread.systemMain() leaves
++            // mBoundApplication == null. Vendor-patched LoadedApk.makeApplicationInner() calls
++            // Application.getProcessName() and Android 17 calls currentPackageName(); both read
++            // mBoundApplication and crash with a NullPointerException. Provide a minimal
++            // AppBindData (processName, appInfo, compatInfo, info) before makeApplication().
++            fillBoundApplication(activityThread, loadedApk, context, processName);
++
++            // FIX: if makeApplication() still fails on a vendor ROM, do not give up. Fall back to
++            // the package context, which is sufficient for typical user services (shell runners).
++            Context serviceContext = context;
++            try {
++                Method makeApplication = loadedApk.getClass().getDeclaredMethod("makeApplication", boolean.class, Instrumentation.class);
++                makeApplication.setAccessible(true);
++                Application application = (Application) makeApplication.invoke(loadedApk, true, null);
++                if (application != null) {
++                    Field mInitialApplication = activityThread.getClass().getDeclaredField("mInitialApplication");
++                    mInitialApplication.setAccessible(true);
++                    mInitialApplication.set(activityThread, application);
++                    serviceContext = application;
++                }
++            } catch (Throwable tr) {
++                Log.w(TAG, String.format("makeApplication failed for %s, falling back to package context", pkg), tr);
++            }
++
++            ClassLoader classLoader = serviceContext.getClassLoader();
+             Class<?> serviceClass = classLoader.loadClass(cls);
+             Constructor<?> constructorWithContext = null;
+             try {
+@@ -86,10 +107,12 @@ public class UserService {
+             } catch (NoSuchMethodException | SecurityException ignored) {
+             }
+             if (constructorWithContext != null) {
+-                service = (IBinder) constructorWithContext.newInstance(application);
++                service = (IBinder) constructorWithContext.newInstance(serviceContext);
+             } else {
+                 service = (IBinder) serviceClass.newInstance();
+             }
++            Log.i(TAG, String.format("service %s/%s created (context=%s)", pkg, cls,
++                    serviceContext instanceof Application ? "application" : "package"));
+         } catch (Throwable tr) {
+             Log.w(TAG, String.format("unable to start service %s/%s...", pkg, cls), tr);
+             return null;
+@@ -97,4 +120,83 @@ public class UserService {
+ 
+         return new Pair<>(service, token);
+     }
++
++    /**
++     * Reads the nice-name that app_process gave this process (e.g. "com.example:shizuku").
++     */
++    private static String readOwnProcessName(String fallback) {
++        try (java.io.FileInputStream in = new java.io.FileInputStream("/proc/self/cmdline")) {
++            byte[] buf = new byte[512];
++            int len = in.read(buf);
++            int end = 0;
++            while (end < len && buf[end] != 0) end++;
++            if (end > 0) {
++                String s = new String(buf, 0, end, java.nio.charset.StandardCharsets.UTF_8).trim();
++                if (!s.isEmpty() && !s.startsWith("/") && !s.equals("app_process") && !s.equals("app_process64")) {
++                    return s;
++                }
++            }
++        } catch (Throwable ignored) {
++        }
++        return fallback;
++    }
++
++    /**
++     * Fills ActivityThread.mBoundApplication with a minimal AppBindData if it is null.
++     * Never throws; failure only means the original behaviour is kept.
++     */
++    private static void fillBoundApplication(Object activityThread, Object loadedApk, Context context, String processName) {
++        try {
++            Field bound = findField(activityThread.getClass(), "mBoundApplication");
++            if (bound == null) {
++                Log.w(TAG, "mBoundApplication not found, skipping fix");
++                return;
++            }
++            if (bound.get(activityThread) != null) {
++                return;
++            }
++            Class<?> appBindDataClass = Class.forName("android.app.ActivityThread$AppBindData");
++            Constructor<?> ctor = appBindDataClass.getDeclaredConstructor();
++            ctor.setAccessible(true);
++            Object data = ctor.newInstance();
++
++            ApplicationInfo appInfo = context.getApplicationInfo();
++            setFieldIfPossible(data, "processName", processName);
++            setFieldIfPossible(data, "appInfo", appInfo);
++            setFieldIfPossible(data, "info", loadedApk);
++            try {
++                Class<?> compatInfoClass = Class.forName("android.content.res.CompatibilityInfo");
++                Object defaultCompatInfo = compatInfoClass.getField("DEFAULT_COMPATIBILITY_INFO").get(null);
++                setFieldIfPossible(data, "compatInfo", defaultCompatInfo);
++            } catch (Throwable ignored) {
++            }
++            bound.set(activityThread, data);
++            Log.i(TAG, String.format("mBoundApplication prepared (process=%s, package=%s)",
++                    processName, appInfo != null ? appInfo.packageName : null));
++        } catch (Throwable tr) {
++            Log.w(TAG, "unable to prepare mBoundApplication", tr);
++        }
++    }
++
++    private static Field findField(Class<?> clazz, String name) {
++        for (Class<?> c = clazz; c != null; c = c.getSuperclass()) {
++            try {
++                Field f = c.getDeclaredField(name);
++                f.setAccessible(true);
++                return f;
++            } catch (NoSuchFieldException ignored) {
++            }
++        }
++        return null;
++    }
++
++    private static void setFieldIfPossible(Object target, String name, Object value) {
++        if (value == null) return;
++        Field f = findField(target.getClass(), name);
++        if (f == null || !f.getType().isInstance(value)) return;
++        try {
++            f.set(target, value);
++        } catch (Throwable ignored) {
++        }
++    }
+ }
+-- 
+2.56.1.windows.1
+

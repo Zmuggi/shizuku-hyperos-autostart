@@ -1,0 +1,16 @@
+Shizuku
+Copyright (c) RikkaW and the Shizuku contributors
+https://github.com/RikkaApps/Shizuku
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Additional restrictions of the Shizuku project (Apache 2.0 section 6) apply:
+- The launcher icons (manager/src/main/res/mipmap*/ic_launcher*.png) may only be used for displaying Shizuku itself.
+- The name "Shizuku", the application id "moe.shizuku.privileged.api" and the permissions
+  "moe.shizuku.manager.permission.*" must not be used by derived apps.
+
+This repository only contains patch files (modifications) for private builds:
+- Fix for the UserService start on HyperOS/MediaTek/Android 16-17 (server-shared/UserService.java)
+- Build adjustments (NDK/CMake versions)
+- Reliable auto start without root (manager: receiver/AutoStart.kt, autostart/*, settings)
+- Two rish fixes taken from the upstream Shizuku-API repository (commits 6d8ff5b, 1c1cac8)
+All changes are marked in the patch files. No binaries of Shizuku are distributed.

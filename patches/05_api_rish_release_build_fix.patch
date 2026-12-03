@@ -1,0 +1,120 @@
+From b4a1a0768a4f9af491e0dc179c37d01d39fee437 Mon Sep 17 00:00:00 2001
+From: vvb2060 <vvb2060@gmail.com>
+Date: Fri, 13 Nov 2026 04:19:08 +0800
+Subject: [PATCH 2/2] rish: fix release build
+
+(cherry picked from commit 1c1cac8d6ef847b22a26d6a9670ae058f0a92da6)
+---
+ rish/src/main/cpp/main.cpp                    |  2 +-
+ rish/src/main/cpp/rikka_rish_RishHost.cpp     |  7 ++++---
+ rish/src/main/cpp/rikka_rish_RishTerminal.cpp | 11 ++++++-----
+ 3 files changed, 11 insertions(+), 9 deletions(-)
+
+diff --git a/rish/src/main/cpp/main.cpp b/rish/src/main/cpp/main.cpp
+index 6ba06b7..4bbfafe 100644
+--- a/rish/src/main/cpp/main.cpp
++++ b/rish/src/main/cpp/main.cpp
+@@ -2,7 +2,7 @@
+ #include "rikka_rish_RishTerminal.h"
+ #include "rikka_rish_RishHost.h"
+ 
+-JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
++JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *) {
+     JNIEnv *env = nullptr;
+ 
+     if (vm->GetEnv((void **) &env, JNI_VERSION_1_6) != JNI_OK)
+diff --git a/rish/src/main/cpp/rikka_rish_RishHost.cpp b/rish/src/main/cpp/rikka_rish_RishHost.cpp
+index e742fcc..ce8fbe8 100644
+--- a/rish/src/main/cpp/rikka_rish_RishHost.cpp
++++ b/rish/src/main/cpp/rikka_rish_RishHost.cpp
+@@ -3,6 +3,7 @@
+ #include <termios.h>
+ #include <fcntl.h>
+ #include <cstdlib>
++#include <atomic>
+ #include <wait.h>
+ #include <android/log.h>
+ #include <pthread.h>
+@@ -56,7 +57,7 @@ static void initVectorFromBlock(const char **vector, const char *block, int coun
+ }
+ 
+ static jintArray RishHost_startHost(
+-        JNIEnv *env, jclass clazz,
++        JNIEnv *env, jclass,
+         jbyteArray argBlock, jint argc,
+         jbyteArray envBlock, jint envc,
+         jbyteArray dirBlock,
+@@ -246,11 +247,11 @@ static jintArray RishHost_startHost(
+     }
+ }
+ 
+-static void RishHost_setWindowSize(JNIEnv *env, jclass clazz, jint ptmx, jlong size) {
++static void RishHost_setWindowSize(JNIEnv *, jclass, jint ptmx, jlong size) {
+     setWindowSize(ptmx, size);
+ }
+ 
+-static jint RishHost_waitFor(JNIEnv *env, jclass clazz, jint pid) {
++static jint RishHost_waitFor(JNIEnv *, jclass, jint pid) {
+     if (pid < 0)
+         return -1;
+ 
+diff --git a/rish/src/main/cpp/rikka_rish_RishTerminal.cpp b/rish/src/main/cpp/rikka_rish_RishTerminal.cpp
+index 217f907..59bcbb5 100644
+--- a/rish/src/main/cpp/rikka_rish_RishTerminal.cpp
++++ b/rish/src/main/cpp/rikka_rish_RishTerminal.cpp
+@@ -3,6 +3,7 @@
+ #include <termios.h>
+ #include <fcntl.h>
+ #include <cstdlib>
++#include <atomic>
+ #include <android/log.h>
+ #include <pthread.h>
+ #include "logging.h"
+@@ -24,7 +25,7 @@ static int64_t getWindowSize(int fd) {
+     return screen_size;
+ }
+ 
+-static jbyte RishTerminal_prepare(JNIEnv *env, jclass clazz) {
++static jbyte RishTerminal_prepare(JNIEnv *, jclass) {
+     jbyte atty = 0;
+     if (isatty(STDIN_FILENO)) atty |= ATTY_IN;
+     if (isatty(STDOUT_FILENO)) atty |= ATTY_OUT;
+@@ -44,7 +45,7 @@ static jbyte RishTerminal_prepare(JNIEnv *env, jclass clazz) {
+ }
+ 
+ static jint RishTerminal_start(
+-        JNIEnv *env, jclass clazz, jbyte tty,
++        JNIEnv *, jclass, jbyte tty,
+         jint stdin_pipe, jint stdout_pipe, jint stderr_pipe) {
+ 
+     int tty_fd;
+@@ -96,7 +97,7 @@ static jint RishTerminal_start(
+         transfer_async(stderr_pipe, STDERR_FILENO/*, func*/);
+     }
+ 
+-    auto sigwinch_handler = [](int sig) {
++    auto sigwinch_handler = [](int) {
+         if (pthread_mutex_unlock(&winch_mutex) != 0) {
+             PLOGE("pthread_mutex_unlock");
+         }
+@@ -107,7 +108,7 @@ static jint RishTerminal_start(
+     return tty_fd;
+ }
+ 
+-static jlong RishTerminal_waitForWindowSizeChange(JNIEnv *env, jclass clazz, jint fd) {
++static jlong RishTerminal_waitForWindowSizeChange(JNIEnv *, jclass, jint fd) {
+     if (pthread_mutex_lock(&winch_mutex) != 0) {
+         PLOGE("pthread_mutex_lock");
+     }
+@@ -115,7 +116,7 @@ static jlong RishTerminal_waitForWindowSizeChange(JNIEnv *env, jclass clazz, jin
+     return (jlong) getWindowSize(fd);
+ }
+ 
+-static void RishTerminal_waitForProcessExit(JNIEnv *env, jclass clazz) {
++static void RishTerminal_waitForProcessExit(JNIEnv *, jclass) {
+     if (pthread_mutex_lock(&mutex) != 0) {
+         PLOGE("pthread_mutex_lock");
+     }
+-- 
+2.56.1.windows.1
+
