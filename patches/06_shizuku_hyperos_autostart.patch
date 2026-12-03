@@ -1,0 +1,1062 @@
+diff --git a/build.gradle b/build.gradle
+index 29c460b5..58e3069a 100644
+--- a/build.gradle
++++ b/build.gradle
+@@ -11,7 +11,7 @@ subprojects {
+         android {
+             compileSdk = 36
+             buildToolsVersion = "36.0.0"
+-            ndkVersion = "29.0.13113456"
++            ndkVersion = "28.2.13676358"
+             defaultConfig {
+                 minSdk = 24
+                 targetSdk = 36
+@@ -30,5 +30,5 @@ def gitCommitCount = Integer.parseInt('git rev-list --count HEAD'.execute([], pr
+ def baseVersionName = "${api_version_major}.6.0"
+ ext {
+     versionCode = gitCommitCount
+-    versionName = "${baseVersionName}.r${gitCommitCount}.${gitCommitId}"
++    versionName = "${baseVersionName}.r${gitCommitCount}.${gitCommitId}-hyperosfix4"
+ }
+diff --git a/manager/build.gradle b/manager/build.gradle
+index 49efbdcb..7f595228 100644
+--- a/manager/build.gradle
++++ b/manager/build.gradle
+@@ -44,7 +44,7 @@ android {
+     externalNativeBuild {
+         cmake {
+             path 'src/main/jni/CMakeLists.txt'
+-            version = "3.31.0+"
++            version = "3.22.1"
+         }
+     }
+     kotlinOptions {
+@@ -157,6 +157,8 @@ dependencies {
+ 
+     implementation 'androidx.browser:browser:1.8.0'
+     implementation 'androidx.core:core-ktx:1.16.0'
++
++    testImplementation 'junit:junit:4.13.2'
+     implementation 'androidx.fragment:fragment-ktx:1.8.7'
+     implementation 'androidx.recyclerview:recyclerview:1.4.0'
+     implementation 'androidx.lifecycle:lifecycle-viewmodel-ktx:2.9.0'
+diff --git a/manager/src/main/AndroidManifest.xml b/manager/src/main/AndroidManifest.xml
+index 3f9f5bf7..b22303a9 100644
+--- a/manager/src/main/AndroidManifest.xml
++++ b/manager/src/main/AndroidManifest.xml
+@@ -3,6 +3,7 @@
+     xmlns:tools="http://schemas.android.com/tools">
+ 
+     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
++    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+     <uses-permission android:name="android.permission.INTERNET" />
+     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+@@ -154,6 +155,28 @@
+             <intent-filter>
+                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+             </intent-filter>
++            <intent-filter>
++                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
++            </intent-filter>
++        </receiver>
++
++        <receiver
++            android:name=".receiver.WifiNetworkReceiver"
++            android:exported="false" />
++
++        <service
++            android:name=".receiver.AutoStartJobService"
++            android:exported="false"
++            android:permission="android.permission.BIND_JOB_SERVICE" />
++
++        <receiver
++            android:name=".receiver.AutoStartReceiver"
++            android:enabled="true"
++            android:exported="true"
++            android:permission="moe.shizuku.manager.permission.API_V23">
++            <intent-filter>
++                <action android:name="moe.shizuku.privileged.api.action.START" />
++            </intent-filter>
+         </receiver>
+ 
+         <receiver
+diff --git a/manager/src/main/java/moe/shizuku/manager/autostart/AutoStartState.kt b/manager/src/main/java/moe/shizuku/manager/autostart/AutoStartState.kt
+new file mode 100644
+index 00000000..5946f7ef
+--- /dev/null
++++ b/manager/src/main/java/moe/shizuku/manager/autostart/AutoStartState.kt
+@@ -0,0 +1,81 @@
++package moe.shizuku.manager.autostart
++
++import android.content.Context
++import android.net.ConnectivityManager
++import android.net.LinkProperties
++import android.net.NetworkCapabilities
++import moe.shizuku.manager.ShizukuSettings
++import java.net.Inet4Address
++
++/** Gespeicherter Zustand des WLAN-Autostarts (geraetegeschuetzter Speicher, auch vor dem Entsperren lesbar). */
++object AutoStartState {
++
++    const val KEY_SHIZUKEY = "autostart_shizukey"
++    private const val KEY_KNOWN = "autostart_known_networks"
++    private const val KEY_LAST_TIME = "autostart_last_time"
++    private const val KEY_LAST_RESULT = "autostart_last_result"
++    private const val KEY_LAST_NET = "autostart_last_net"
++    private const val MAX_KNOWN = 10
++
++    enum class Result { STARTED, NO_WIFI, NOT_ALLOWED, ADB_WIFI_REFUSED, NO_MDNS, CONNECT_FAILED, NOT_REACHABLE, UNSUPPORTED, ERROR }
++
++    private fun prefs() = ShizukuSettings.getPreferences()
++
++    fun shizuKeyDetection(): Boolean = prefs().getBoolean(KEY_SHIZUKEY, true)
++
++    const val KEY_WIFI_OFF = "autostart_wifi_off"
++
++    /** Kabelloses Debugging nach erfolgreichem Autostart wieder ausschalten (Standard: ja). */
++    fun wifiOffAfterStart(): Boolean = prefs().getBoolean(KEY_WIFI_OFF, true)
++
++    fun known(): Set<String> = prefs().getStringSet(KEY_KNOWN, emptySet())!!.toSet()
++
++    /** @return true, wenn der Fingerabdruck neu aufgenommen wurde. */
++    fun remember(fingerprint: String): Boolean {
++        val cur = known()
++        if (fingerprint in cur || cur.size >= MAX_KNOWN) return false
++        prefs().edit().putStringSet(KEY_KNOWN, cur + fingerprint).apply()
++        return true
++    }
++
++    fun clearKnown() {
++        prefs().edit().remove(KEY_KNOWN).apply()
++    }
++
++    fun saveResult(result: Result, net: String?) {
++        prefs().edit()
++            .putLong(KEY_LAST_TIME, System.currentTimeMillis())
++            .putString(KEY_LAST_RESULT, result.name)
++            .putString(KEY_LAST_NET, net ?: "")
++            .apply()
++    }
++
++    data class Last(val time: Long, val result: Result?, val net: String)
++
++    fun last(): Last? {
++        val t = prefs().getLong(KEY_LAST_TIME, 0L)
++        if (t == 0L) return null
++        val r = prefs().getString(KEY_LAST_RESULT, null)?.let { n -> Result.values().firstOrNull { it.name == n } }
++        return Last(t, r, prefs().getString(KEY_LAST_NET, "") ?: "")
++    }
++
++    fun toInfo(lp: LinkProperties): WifiNetInfo {
++        val v4 = lp.linkAddresses.filter { it.address is Inet4Address }
++            .map { "${it.address.hostAddress}/${it.prefixLength}" }
++        val defaults = lp.routes.filter { it.isDefaultRoute && it.hasGateway() }
++        val gw = defaults.firstOrNull { it.gateway is Inet4Address }?.gateway?.hostAddress
++        return WifiNetInfo(v4, defaults.isNotEmpty(), gw)
++    }
++
++    /** Alle verbundenen WLANs (ohne VPN – Tailscale & Co. melden das WLAN als Unterbau mit). */
++    fun currentWifi(context: Context): List<WifiNetInfo> {
++        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return emptyList()
++        @Suppress("DEPRECATION")
++        return cm.allNetworks.mapNotNull { net ->
++            val caps = cm.getNetworkCapabilities(net) ?: return@mapNotNull null
++            if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return@mapNotNull null
++            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return@mapNotNull null
++            cm.getLinkProperties(net)?.let { toInfo(it) }
++        }
++    }
++}
+diff --git a/manager/src/main/java/moe/shizuku/manager/autostart/NetworkPolicy.kt b/manager/src/main/java/moe/shizuku/manager/autostart/NetworkPolicy.kt
+new file mode 100644
+index 00000000..c620b14b
+--- /dev/null
++++ b/manager/src/main/java/moe/shizuku/manager/autostart/NetworkPolicy.kt
+@@ -0,0 +1,96 @@
++package moe.shizuku.manager.autostart
++
++/**
++ * Beschreibung eines verbundenen WLANs ohne Android-Klassen (damit die Regeln per Unit-Test pruefbar sind).
++ *
++ * @param ipv4 eigene IPv4-Adressen mit Praefix, z. B. "192.168.4.2/24"
++ * @param hasDefaultRoute true, wenn das Netz eine Default-Route ueber ein Gateway hat (IPv4 oder IPv6)
++ * @param gateway IPv4-Gateway der Default-Route, falls vorhanden
++ */
++data class WifiNetInfo(
++    val ipv4: List<String>,
++    val hasDefaultRoute: Boolean,
++    val gateway: String?,
++)
++
++/**
++ * Entscheidet, ob Shizuku in einem WLAN selbst "Drahtloses Debugging" einschalten darf.
++ *
++ * Erlaubt sind nur
++ *  - gemerkte WLANs (Fingerabdruck aus Subnetz + Gateway; automatisch gelernt, sobald Android dort
++ *    kabelloses Debugging als vertrauenswuerdig gestartet hat, oder per "Aktuelles WLAN merken"),
++ *  - das WLAN eines ShizuKey: Adresse in 192.168.4.0/24 UND keine Default-Route.
++ *    Die fehlende Default-Route ist Pflicht: Router/IoT-Netze mit 192.168.4.x haben immer ein Gateway.
++ *
++ * In allen anderen WLANs (Cafe, Hotel) wird nichts eingeschaltet, damit Android nicht nachfragt.
++ * Ohne Standort-Berechtigung ist die SSID nicht lesbar, deshalb der Fingerabdruck.
++ */
++object NetworkPolicy {
++
++    enum class Reason { SHIZUKEY, KNOWN, NONE }
++
++    data class Decision(val reason: Reason, val fingerprint: String?) {
++        val allowed: Boolean get() = reason != Reason.NONE
++    }
++
++    private const val SHIZUKEY_NET = "192.168.4.0"
++    private const val SHIZUKEY_PREFIX = 24
++
++    /** "a.b.c.d/n" -> (Adresse als Int, Praefixlaenge) oder null bei ungueltiger Eingabe. */
++    internal fun parse(cidr: String): Pair<Int, Int>? {
++        val parts = cidr.trim().split('/')
++        if (parts.size != 2) return null
++        val prefix = parts[1].toIntOrNull() ?: return null
++        if (prefix !in 0..32) return null
++        val addr = toInt(parts[0]) ?: return null
++        return addr to prefix
++    }
++
++    internal fun toInt(ip: String): Int? {
++        val o = ip.trim().split('.')
++        if (o.size != 4) return null
++        var v = 0
++        for (s in o) {
++            val n = s.toIntOrNull() ?: return null
++            if (n !in 0..255) return null
++            v = (v shl 8) or n
++        }
++        return v
++    }
++
++    internal fun toIp(v: Int): String =
++        "${(v ushr 24) and 255}.${(v ushr 16) and 255}.${(v ushr 8) and 255}.${v and 255}"
++
++    private fun mask(prefix: Int): Int = if (prefix == 0) 0 else (-1 shl (32 - prefix))
++
++    /** Subnetz der ersten gueltigen IPv4-Adresse, z. B. "192.168.178.0/24". */
++    fun subnet(info: WifiNetInfo): String? {
++        for (a in info.ipv4) {
++            val (addr, prefix) = parse(a) ?: continue
++            return "${toIp(addr and mask(prefix))}/$prefix"
++        }
++        return null
++    }
++
++    /** Fingerabdruck "Subnetz|gw=Gateway" oder null (z. B. reines IPv6-Netz). */
++    fun fingerprint(info: WifiNetInfo): String? {
++        val net = subnet(info) ?: return null
++        return "$net|gw=${info.gateway ?: "-"}"
++    }
++
++    fun isShizuKey(info: WifiNetInfo): Boolean {
++        if (info.hasDefaultRoute) return false
++        val keyNet = toInt(SHIZUKEY_NET)!!
++        return info.ipv4.any { a ->
++            val (addr, prefix) = parse(a) ?: return@any false
++            prefix >= SHIZUKEY_PREFIX && (addr and mask(SHIZUKEY_PREFIX)) == keyNet
++        }
++    }
++
++    fun decide(info: WifiNetInfo, known: Set<String>, shizuKeyDetection: Boolean): Decision {
++        val fp = fingerprint(info)
++        if (shizuKeyDetection && isShizuKey(info)) return Decision(Reason.SHIZUKEY, fp)
++        if (fp != null && fp in known) return Decision(Reason.KNOWN, fp)
++        return Decision(Reason.NONE, fp)
++    }
++}
+diff --git a/manager/src/main/java/moe/shizuku/manager/home/HomeActivity.kt b/manager/src/main/java/moe/shizuku/manager/home/HomeActivity.kt
+index 6cd0228a..50c81bf5 100644
+--- a/manager/src/main/java/moe/shizuku/manager/home/HomeActivity.kt
++++ b/manager/src/main/java/moe/shizuku/manager/home/HomeActivity.kt
+@@ -53,6 +53,7 @@ abstract class HomeActivity : AppBarActivity() {
+                 val status = homeModel.serviceStatus.value?.data ?: return@observe
+                 adapter.updateData()
+                 ShizukuSettings.setLastLaunchMode(if (status.uid == 0) ShizukuSettings.LaunchMethod.ROOT else ShizukuSettings.LaunchMethod.ADB)
++                if (status.uid != 0) moe.shizuku.manager.receiver.AutoStart.schedulePeriodic(this)
+             }
+         }
+         appsModel.grantedCount.observe(this) {
+diff --git a/manager/src/main/java/moe/shizuku/manager/receiver/AutoStart.kt b/manager/src/main/java/moe/shizuku/manager/receiver/AutoStart.kt
+new file mode 100644
+index 00000000..7e84a037
+--- /dev/null
++++ b/manager/src/main/java/moe/shizuku/manager/receiver/AutoStart.kt
+@@ -0,0 +1,379 @@
++package moe.shizuku.manager.receiver
++
++import android.Manifest.permission.WRITE_SECURE_SETTINGS
++import android.app.PendingIntent
++import android.app.job.JobInfo
++import android.app.job.JobParameters
++import android.app.job.JobScheduler
++import android.app.job.JobService
++import android.content.BroadcastReceiver
++import android.content.ComponentName
++import android.content.Context
++import android.content.Intent
++import android.content.pm.PackageManager
++import android.net.ConnectivityManager
++import android.net.NetworkCapabilities
++import android.net.NetworkRequest
++import android.os.Build
++import android.provider.Settings
++import android.util.Log
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.launch
++import moe.shizuku.manager.ShizukuSettings
++import moe.shizuku.manager.ShizukuSettings.LaunchMethod
++import moe.shizuku.manager.adb.AdbClient
++import moe.shizuku.manager.adb.AdbKey
++import moe.shizuku.manager.adb.AdbMdns
++import moe.shizuku.manager.adb.PreferenceAdbKeyStore
++import moe.shizuku.manager.autostart.AutoStartState
++import moe.shizuku.manager.autostart.AutoStartState.Result
++import moe.shizuku.manager.autostart.NetworkPolicy
++import moe.shizuku.manager.starter.Starter
++import moe.shizuku.manager.utils.UserHandleCompat
++import rikka.shizuku.Shizuku
++import java.util.concurrent.CountDownLatch
++import java.util.concurrent.TimeUnit
++import java.util.concurrent.atomic.AtomicBoolean
++import java.util.concurrent.atomic.AtomicLong
++
++/**
++ * Robuster Autostart ohne Root (Eigenbau "hyperosfix").
++ *
++ * Original-Verhalten: beim Booten genau ein Versuch mit 3 s mDNS-Wartezeit. Ist das WLAN dann noch
++ * nicht verbunden, startet Shizuku nie.
++ *
++ * hyperosfix2/3:
++ *  - Start-Job ueber JobScheduler mit WLAN-Bedingung, bei Misserfolg Wiederholung mit Backoff.
++ *  - Periodischer Waechter-Job (15 min, nur im WLAN).
++ *  - Start-Broadcast fuer Automations-Apps (nur Apps mit Shizuku-Berechtigung API_V23).
++ *
++ * hyperosfix4 (Teil A):
++ *  - "Drahtloses Debugging" wird nur noch in erlaubten WLANs eingeschaltet (gemerkte WLANs, ShizuKey-WLAN,
++ *    siehe [NetworkPolicy]). In fremden WLANs fragt Android dadurch nicht mehr nach.
++ *    Hat Android es selbst schon eingeschaltet (Android 17 macht das in vertrauenswuerdigen WLANs),
++ *    wird nur gestartet und nichts umgeschaltet.
++ *  - WLAN-Callback per PendingIntent (ueberlebt das Beenden der App). Android stellt ihn nur einmal zu, darum wird
++ *    er scharf geschaltet, solange Shizuku nicht laeuft: beim Hochfahren, nach App-Update und vom Waechter.
++ *  - Waechter alle 15 min ohne Netz-Bedingung (ein ShizuKey-WLAN ohne Internet wird nie Standardnetz, und nur
++ *    darauf schaut JobScheduler).
++ *  - mDNS bis 3 x 15 s; Ergebnis (Zeit, Netz, Erfolg/Fehler) wird gespeichert und in den Einstellungen gezeigt.
++ *  - Entprellen: ein Versuch gleichzeitig, mindestens 20 s Abstand.
++ */
++object AutoStart {
++
++    const val TAG = "ShizukuAutoStart"
++    const val ACTION_START = "moe.shizuku.privileged.api.action.START"
++    private const val JOB_ID_NOW = 0x5A01
++    private const val JOB_ID_PERIODIC = 0x5A02
++    const val JOB_ID_NET = 0x5A03
++    private const val MIN_GAP_MS = 20_000L
++    private val running = AtomicBoolean(false)
++    private val lastAttempt = AtomicLong(0L)
++
++    fun isRunning(): Boolean = try { Shizuku.pingBinder() } catch (_: Throwable) { false }
++
++    fun isSupported(context: Context): Boolean {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
++        if (UserHandleCompat.myUserId() > 0) return false
++        if (context.checkSelfPermission(WRITE_SECURE_SETTINGS) != PackageManager.PERMISSION_GRANTED) return false
++        return ShizukuSettings.getLastLaunchMode() != LaunchMethod.ROOT
++    }
++
++    /** Autostart ist an, wenn der Boot-Empfaenger in den Shizuku-Einstellungen aktiviert ist. */
++    fun isEnabledByUser(context: Context): Boolean {
++        val cn = ComponentName(context, BootCompleteReceiver::class.java)
++        val state = context.packageManager.getComponentEnabledSetting(cn)
++        return state != PackageManager.COMPONENT_ENABLED_STATE_DISABLED
++    }
++
++    private fun wifiRequest(): NetworkRequest = NetworkRequest.Builder()
++        .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
++        .build()
++
++    /** Fuer den Callback auch WLANs ohne Internet (ShizuKey bietet bewusst kein Gateway an). */
++    private fun wifiAnyRequest(): NetworkRequest = NetworkRequest.Builder()
++        .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
++        .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
++        .build()
++
++    private fun callbackIntent(context: Context): PendingIntent = PendingIntent.getBroadcast(
++        context, 0, Intent(context, WifiNetworkReceiver::class.java),
++        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
++    )
++
++    /**
++     * WLAN-Callback scharf schalten.
++     * Android behandelt PendingIntent-Callbacks als Einmal-Ereignis: Nach der ersten Zustellung gibt
++     * ConnectivityService die Anfrage nach 5 s wieder frei. Ist beim Registrieren schon ein WLAN da, loest er
++     * sofort aus und ist danach weg. Darum nur scharf schalten, wenn Shizuku nicht laeuft: beim Hochfahren,
++     * nach einem App-Update, beim Einschalten in den Einstellungen und durch den Waechter, wenn gerade kein WLAN da ist.
++     */
++    fun armWifiCallback(context: Context) {
++        if (!isSupported(context) || !isEnabledByUser(context)) return
++        if (isRunning()) return
++        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return
++        runCatching { cm.registerNetworkCallback(wifiAnyRequest(), callbackIntent(context)) }
++            .onSuccess { Log.i(TAG, "WLAN-Callback scharf geschaltet") }
++            .onFailure { Log.w(TAG, "WLAN-Callback nicht registrierbar", it) }
++    }
++
++    fun unregisterWifiCallback(context: Context) {
++        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return
++        runCatching { cm.unregisterNetworkCallback(callbackIntent(context)) }
++    }
++
++    /** Einmaliger Start-Job, sobald WLAN verbunden ist (mit Wiederholung bei Misserfolg). */
++    fun scheduleNow(context: Context) {
++        if (!isSupported(context)) return
++        val js = context.getSystemService(JobScheduler::class.java) ?: return
++        val job = JobInfo.Builder(JOB_ID_NOW, ComponentName(context, AutoStartJobService::class.java))
++            .setRequiredNetwork(wifiRequest())
++            .setBackoffCriteria(30_000L, JobInfo.BACKOFF_POLICY_EXPONENTIAL)
++            .setPersisted(true)
++            .build()
++        val r = runCatching { js.schedule(job) }.onFailure { Log.w(TAG, "Start-Job nicht planbar", it) }.getOrNull()
++        Log.i(TAG, "Start-Job geplant (Ergebnis $r)")
++    }
++
++    /** Job nach WLAN-Callback: ohne Netz-Bedingung, weil ein ShizuKey-WLAN kein Internet hat. */
++    fun scheduleNet(context: Context) {
++        if (!isSupported(context)) return
++        val js = context.getSystemService(JobScheduler::class.java) ?: return
++        val job = JobInfo.Builder(JOB_ID_NET, ComponentName(context, AutoStartJobService::class.java))
++            .setOverrideDeadline(3_000L)
++            .setBackoffCriteria(30_000L, JobInfo.BACKOFF_POLICY_LINEAR)
++            .build()
++        runCatching { js.schedule(job) }.onFailure { Log.w(TAG, "WLAN-Job nicht planbar", it) }
++    }
++
++    /**
++     * Waechter alle 15 min, ohne Netz-Bedingung: JobScheduler prueft nur das Standardnetz der App, und ein
++     * ShizuKey-WLAN (ohne Internet) wird nie Standardnetz. Ersetzt die alte Form mit WLAN-Bedingung.
++     */
++    fun schedulePeriodic(context: Context) {
++        if (!isSupported(context) || !isEnabledByUser(context)) return
++        val js = context.getSystemService(JobScheduler::class.java) ?: return
++        val pending = runCatching { js.getPendingJob(JOB_ID_PERIODIC) }.getOrNull()
++        if (pending != null && pending.requiredNetwork == null) return
++        val job = JobInfo.Builder(JOB_ID_PERIODIC, ComponentName(context, AutoStartJobService::class.java))
++            .setPeriodic(15 * 60_000L)
++            .setPersisted(true)
++            .build()
++        val r = runCatching { js.schedule(job) }.onFailure { Log.w(TAG, "Waechter-Job nicht planbar", it) }.getOrNull()
++        Log.i(TAG, "Waechter-Job geplant (Ergebnis $r)")
++    }
++
++    fun cancelAll(context: Context) {
++        val js = context.getSystemService(JobScheduler::class.java) ?: return
++        js.cancel(JOB_ID_NOW)
++        js.cancel(JOB_ID_PERIODIC)
++        js.cancel(JOB_ID_NET)
++        unregisterWifiCallback(context)
++    }
++
++    private fun adbWifiOn(context: Context) =
++        Settings.Global.getInt(context.contentResolver, "adb_wifi_enabled", 0) == 1
++
++    /** Sucht per mDNS den TLS-Port von adbd; -1, wenn in der Zeit nichts gefunden wurde. */
++    private fun findAdbPort(context: Context, seconds: Long): Int {
++        val latch = CountDownLatch(1)
++        var found = -1
++        val mdns = AdbMdns(context, AdbMdns.TLS_CONNECT) { port ->
++            if (port > 0 && latch.count > 0L) {
++                found = port
++                latch.countDown()
++            }
++        }
++        mdns.start()
++        latch.await(seconds, TimeUnit.SECONDS)
++        mdns.stop()
++        return found
++    }
++
++    /** Fingerabdruecke der verbundenen WLANs merken (ausser ShizuKey-Netz). */
++    private fun learnCurrent(context: Context) {
++        for (info in AutoStartState.currentWifi(context)) {
++            if (NetworkPolicy.isShizuKey(info)) continue
++            val fp = NetworkPolicy.fingerprint(info) ?: continue
++            if (AutoStartState.remember(fp)) Log.i(TAG, "WLAN gemerkt: $fp")
++        }
++    }
++
++    /**
++     * Shizuku laeuft schon: Liegt ein noch nicht gemerktes WLAN an und hat Android dort selbst kabelloses
++     * Debugging gestartet (= von Android als vertrauenswuerdig eingestuft), dieses WLAN merken.
++     */
++    fun learnIfTrusted(context: Context) {
++        if (!adbWifiOn(context)) return
++        val known = AutoStartState.known()
++        val unknown = AutoStartState.currentWifi(context).any { info ->
++            !NetworkPolicy.isShizuKey(info) && NetworkPolicy.fingerprint(info)?.let { it !in known } == true
++        }
++        if (!unknown) return
++        if (findAdbPort(context, 5) > 0) learnCurrent(context)
++    }
++
++    /** Blockierender Startversuch (nicht auf dem Main-Thread aufrufen). */
++    fun tryStart(context: Context, mdnsTimeoutSeconds: Long = 15): Boolean =
++        tryStartResult(context, mdnsTimeoutSeconds) == Result.STARTED
++
++    /**
++     * @return Ergebnis, oder null wenn uebersprungen (laeuft schon / Versuch laeuft / zu kurz nach dem letzten).
++     */
++    fun tryStartResult(context: Context, mdnsTimeoutSeconds: Long = 15, attempts: Int = 3): Result? {
++        if (isRunning()) return null
++        if (!isSupported(context)) {
++            Log.w(TAG, "Autostart nicht moeglich (Android < 13, WRITE_SECURE_SETTINGS fehlt oder Root-Modus)")
++            AutoStartState.saveResult(Result.UNSUPPORTED, null)
++            return Result.UNSUPPORTED
++        }
++        if (!running.compareAndSet(false, true)) {
++            Log.i(TAG, "Startversuch laeuft bereits")
++            return null
++        }
++        var netLabel: String? = null
++        fun done(r: Result): Result {
++            AutoStartState.saveResult(r, netLabel)
++            Log.i(TAG, "Ergebnis $r (${netLabel ?: "-"})")
++            return r
++        }
++        try {
++            val cr = context.contentResolver
++            val wifi = AutoStartState.currentWifi(context)
++            if (wifi.isEmpty()) return done(Result.NO_WIFI)
++
++            val known = AutoStartState.known()
++            val detect = AutoStartState.shizuKeyDetection()
++            val decisions = wifi.map { NetworkPolicy.decide(it, known, detect) }
++            val allowed = decisions.firstOrNull { it.allowed }
++            val pick = allowed ?: decisions.first()
++            netLabel = (pick.fingerprint ?: "?") + " (" + pick.reason.name + ")"
++
++            val alreadyOn = adbWifiOn(context)
++            if (!alreadyOn && allowed == null) {
++                // Fremdes WLAN: nichts einschalten, sonst fragt Android nach
++                return done(Result.NOT_ALLOWED)
++            }
++            // Entprellen erst hier: eine Ablehnung in einem fremden WLAN soll einen ShizuKey kurz danach nicht blockieren
++            val now = System.currentTimeMillis()
++            if (now - lastAttempt.get() < MIN_GAP_MS) {
++                Log.i(TAG, "letzter Versuch vor weniger als 20 s – uebersprungen")
++                return null
++            }
++            lastAttempt.set(now)
++            if (!alreadyOn) {
++                Settings.Global.putInt(cr, Settings.Global.ADB_ENABLED, 1)
++                Settings.Global.putLong(cr, "adb_allowed_connection_time", 0L)
++                Settings.Global.putInt(cr, "adb_wifi_enabled", 1)
++                if (!adbWifiOn(context)) {
++                    Log.w(TAG, "Drahtloses Debugging laesst sich nicht einschalten (WLAN nicht vertrauenswuerdig?)")
++                    return done(Result.ADB_WIFI_REFUSED)
++                }
++            }
++
++            var port = -1
++            for (i in 1..attempts) {
++                port = findAdbPort(context, mdnsTimeoutSeconds)
++                if (port > 0) break
++                if (!adbWifiOn(context)) return done(Result.ADB_WIFI_REFUSED)
++                Log.i(TAG, "mDNS-Versuch $i/$attempts ohne Ergebnis")
++            }
++            if (port <= 0) return done(Result.NO_MDNS)
++
++            try {
++                val key = AdbKey(PreferenceAdbKeyStore(ShizukuSettings.getPreferences()), "shizuku")
++                val client = AdbClient("127.0.0.1", port, key)
++                client.connect()
++                client.shellCommand(Starter.internalCommand, null)
++                client.close()
++                Log.i(TAG, "Startbefehl ueber Port $port gesendet")
++            } catch (e: Exception) {
++                Log.w(TAG, "Verbindung zu adbd (Port $port) fehlgeschlagen – Koppeln noetig?", e)
++                return done(Result.CONNECT_FAILED)
++            }
++            // Android hat adbd hier laufen lassen -> WLAN ist vertrauenswuerdig -> merken
++            if (pick.reason != NetworkPolicy.Reason.SHIZUKEY) learnCurrent(context)
++
++            // Dienst braucht ein paar Sekunden, bis er den Binder verteilt
++            for (i in 0 until 20) {
++                if (isRunning()) {
++                    // Android 17 startet kabelloses Debugging bei jedem WLAN-Wechsel neu, solange es an ist, und fragt
++                    // in fremden WLANs nach. Der Shizuku-Dienst braucht es nach dem Start nicht mehr -> ausschalten.
++                    // In erlaubten WLANs schaltet der Autostart es bei Bedarf wieder ein.
++                    if (AutoStartState.wifiOffAfterStart()) {
++                        Thread.sleep(1500)
++                        Settings.Global.putInt(cr, "adb_wifi_enabled", 0)
++                        Log.i(TAG, "Kabelloses Debugging nach dem Start ausgeschaltet")
++                    }
++                    return done(Result.STARTED)
++                }
++                Thread.sleep(500)
++            }
++            Log.w(TAG, "Startbefehl gesendet, Dienst aber nicht erreichbar")
++            return done(Result.NOT_REACHABLE)
++        } catch (t: Throwable) {
++            Log.w(TAG, "Autostart fehlgeschlagen", t)
++            return done(Result.ERROR)
++        } finally {
++            running.set(false)
++        }
++    }
++
++    /** Wiederholen lohnt nur bei voruebergehenden Fehlern, nicht in fremden WLANs. */
++    fun shouldRetry(r: Result?): Boolean = when (r) {
++        Result.NO_MDNS, Result.CONNECT_FAILED, Result.NOT_REACHABLE, Result.ERROR -> true
++        else -> false
++    }
++}
++
++class AutoStartJobService : JobService() {
++
++    override fun onStartJob(params: JobParameters): Boolean {
++        CoroutineScope(Dispatchers.IO).launch {
++            val ctx = applicationContext
++            if (AutoStart.isRunning()) {
++                Log.i(AutoStart.TAG, "Job ${params.jobId}: Shizuku laeuft bereits")
++                runCatching { AutoStart.learnIfTrusted(ctx) }
++                jobFinished(params, false)
++                return@launch
++            }
++            val r = AutoStart.tryStartResult(ctx)
++            Log.i(AutoStart.TAG, "Job ${params.jobId}: Ergebnis $r")
++            // Kein WLAN da: Callback scharf schalten, damit ein spaeter auftauchendes WLAN (z. B. ShizuKey) sofort
++            // startet. Mit WLAN nicht, sonst loest er sofort wieder aus (Schleife).
++            if (r == Result.NO_WIFI) AutoStart.armWifiCallback(ctx)
++            // Einmal-Jobs bei voruebergehendem Fehler mit Backoff wiederholen; der Waechter laeuft ohnehin weiter
++            jobFinished(params, AutoStart.shouldRetry(r) && !params.jobId.isPeriodic())
++        }
++        return true
++    }
++
++    override fun onStopJob(params: JobParameters): Boolean = true
++
++    private fun Int.isPeriodic() = this == 0x5A02
++}
++
++/** Start auf Anforderung (z. B. MacroDroid). Absender braucht die Shizuku-Berechtigung API_V23. */
++class AutoStartReceiver : BroadcastReceiver() {
++    override fun onReceive(context: Context, intent: Intent) {
++        if (intent.action != AutoStart.ACTION_START) return
++        if (AutoStart.isRunning()) return
++        val pending = goAsync()
++        CoroutineScope(Dispatchers.IO).launch {
++            val r = AutoStart.tryStartResult(context.applicationContext, mdnsTimeoutSeconds = 8, attempts = 1)
++            if (AutoStart.shouldRetry(r)) AutoStart.scheduleNow(context.applicationContext)
++            pending.finish()
++        }
++    }
++}
++
++/** Empfaenger des WLAN-Callbacks (PendingIntent von ConnectivityService): neues WLAN verfuegbar. */
++class WifiNetworkReceiver : BroadcastReceiver() {
++    override fun onReceive(context: Context, intent: Intent) {
++        val app = context.applicationContext
++        if (!AutoStart.isSupported(app) || !AutoStart.isEnabledByUser(app)) return
++        Log.i(AutoStart.TAG, "WLAN verfuegbar – Job wird geplant")
++        AutoStart.scheduleNet(app)
++    }
++}
+diff --git a/manager/src/main/java/moe/shizuku/manager/receiver/BootCompleteReceiver.kt b/manager/src/main/java/moe/shizuku/manager/receiver/BootCompleteReceiver.kt
+index 225ae3d9..7250c70e 100644
+--- a/manager/src/main/java/moe/shizuku/manager/receiver/BootCompleteReceiver.kt
++++ b/manager/src/main/java/moe/shizuku/manager/receiver/BootCompleteReceiver.kt
+@@ -29,6 +29,14 @@ import java.util.concurrent.TimeUnit
+ class BootCompleteReceiver : BroadcastReceiver() {
+ 
+     override fun onReceive(context: Context, intent: Intent) {
++        if (Intent.ACTION_MY_PACKAGE_REPLACED == intent.action) {
++            // hyperosfix4: PendingIntent-Callbacks und Jobs gehen beim Update verloren -> neu anlegen
++            if (UserHandleCompat.myUserId() == 0 && AutoStart.isSupported(context)) {
++                AutoStart.armWifiCallback(context)
++                AutoStart.schedulePeriodic(context)
++            }
++            return
++        }
+         if (Intent.ACTION_LOCKED_BOOT_COMPLETED != intent.action
+             && Intent.ACTION_BOOT_COMPLETED != intent.action) {
+             return
+@@ -38,10 +46,12 @@ class BootCompleteReceiver : BroadcastReceiver() {
+ 
+         if (ShizukuSettings.getLastLaunchMode() == LaunchMethod.ROOT) {
+             rootStart(context)
+-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU // https://r.android.com/2128832
+-            && context.checkSelfPermission(WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED
+-            && ShizukuSettings.getLastLaunchMode() == LaunchMethod.ADB) {
+-            adbStart(context)
++        } else if (AutoStart.isSupported(context)) {
++            // hyperosfix: statt eines einzigen 3-s-Versuchs einen Job planen, der startet,
++            // sobald WLAN verbunden ist, und bei Misserfolg automatisch wiederholt.
++            AutoStart.scheduleNow(context)
++            AutoStart.schedulePeriodic(context)
++            AutoStart.armWifiCallback(context)
+         } else {
+             Log.w(AppConstants.TAG, "No support start on boot")
+         }
+diff --git a/manager/src/main/java/moe/shizuku/manager/settings/SettingsFragment.kt b/manager/src/main/java/moe/shizuku/manager/settings/SettingsFragment.kt
+index 2aaedfc5..031df78d 100644
+--- a/manager/src/main/java/moe/shizuku/manager/settings/SettingsFragment.kt
++++ b/manager/src/main/java/moe/shizuku/manager/settings/SettingsFragment.kt
+@@ -16,6 +16,8 @@ import moe.shizuku.manager.R
+ import moe.shizuku.manager.ShizukuSettings
+ import moe.shizuku.manager.ShizukuSettings.KEEP_START_ON_BOOT
+ import moe.shizuku.manager.app.ThemeHelper
++import moe.shizuku.manager.autostart.AutoStartState
++import moe.shizuku.manager.autostart.NetworkPolicy
+ import moe.shizuku.manager.app.ThemeHelper.KEY_BLACK_NIGHT_THEME
+ import moe.shizuku.manager.app.ThemeHelper.KEY_USE_SYSTEM_COLOR
+ import moe.shizuku.manager.ktx.isComponentEnabled
+@@ -68,6 +70,10 @@ class SettingsFragment : PreferenceFragmentCompat() {
+             Preference.OnPreferenceChangeListener { _: Preference?, newValue: Any ->
+                 if (newValue is Boolean) {
+                     context.packageManager.setComponentEnabled(componentName, newValue)
++                    if (newValue) {
++                        moe.shizuku.manager.receiver.AutoStart.schedulePeriodic(context)
++                        moe.shizuku.manager.receiver.AutoStart.armWifiCallback(context)
++                    } else moe.shizuku.manager.receiver.AutoStart.cancelAll(context)
+                     context.packageManager.isComponentEnabled(componentName) == newValue
+                 } else false
+             }
+@@ -86,6 +92,7 @@ class SettingsFragment : PreferenceFragmentCompat() {
+             }
+ 
+         setupLocalePreference()
++        setupAutostart(context)
+ 
+         nightModePreference.value = ShizukuSettings.getNightMode()
+         nightModePreference.onPreferenceChangeListener =
+@@ -158,6 +165,83 @@ class SettingsFragment : PreferenceFragmentCompat() {
+         return recyclerView
+     }
+ 
++    /** hyperosfix4: WLAN-Autostart (gemerkte WLANs, ShizuKey, Status, WRITE_SECURE_SETTINGS). */
++    private fun setupAutostart(context: Context) {
++        val category = findPreference<PreferenceCategory>("autostart_wifi") ?: return
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
++            category.isVisible = false
++            return
++        }
++        val add = findPreference<Preference>("autostart_add_current")!!
++        val known = findPreference<Preference>("autostart_known")!!
++        val status = findPreference<Preference>("autostart_status")!!
++        val wss = findPreference<Preference>("autostart_wss")!!
++
++        fun resultText(r: AutoStartState.Result?): String = getString(
++            when (r) {
++                AutoStartState.Result.STARTED -> R.string.autostart_result_started
++                AutoStartState.Result.NO_WIFI -> R.string.autostart_result_no_wifi
++                AutoStartState.Result.NOT_ALLOWED -> R.string.autostart_result_not_allowed
++                AutoStartState.Result.ADB_WIFI_REFUSED -> R.string.autostart_result_refused
++                AutoStartState.Result.NO_MDNS -> R.string.autostart_result_no_mdns
++                AutoStartState.Result.CONNECT_FAILED -> R.string.autostart_result_connect_failed
++                AutoStartState.Result.NOT_REACHABLE -> R.string.autostart_result_not_reachable
++                AutoStartState.Result.UNSUPPORTED -> R.string.autostart_result_unsupported
++                else -> R.string.autostart_result_error
++            }
++        )
++
++        fun currentFingerprints() = AutoStartState.currentWifi(context)
++            .filter { !NetworkPolicy.isShizuKey(it) }
++            .mapNotNull { NetworkPolicy.fingerprint(it) }
++
++        fun refresh() {
++            val list = AutoStartState.known()
++            known.summary = if (list.isEmpty()) getString(R.string.autostart_known_empty) else list.sorted().joinToString("\n")
++            val cur = currentFingerprints()
++            add.summary = if (cur.isEmpty()) getString(R.string.autostart_add_current_none) else cur.joinToString("\n")
++            add.isEnabled = cur.isNotEmpty()
++            val last = AutoStartState.last()
++            status.summary = if (last == null) getString(R.string.autostart_status_none) else {
++                val time = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT)
++                    .format(Date(last.time))
++                "$time · ${resultText(last.result)}" + if (last.net.isNotEmpty()) "\n${last.net}" else ""
++            }
++            val granted = context.checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS) ==
++                    android.content.pm.PackageManager.PERMISSION_GRANTED
++            wss.summary = getString(if (granted) R.string.autostart_wss_granted else R.string.autostart_wss_missing)
++        }
++
++        add.setOnPreferenceClickListener {
++            currentFingerprints().forEach { AutoStartState.remember(it) }
++            android.widget.Toast.makeText(context, R.string.autostart_added, android.widget.Toast.LENGTH_SHORT).show()
++            refresh()
++            true
++        }
++        known.setOnPreferenceClickListener {
++            if (AutoStartState.known().isNotEmpty()) {
++                androidx.appcompat.app.AlertDialog.Builder(context)
++                    .setTitle(R.string.autostart_known)
++                    .setMessage(R.string.autostart_clear_question)
++                    .setPositiveButton(R.string.autostart_clear) { _, _ ->
++                        AutoStartState.clearKnown()
++                        refresh()
++                    }
++                    .setNegativeButton(android.R.string.cancel, null)
++                    .show()
++            }
++            true
++        }
++        wss.setOnPreferenceClickListener {
++            val cmd = "adb shell pm grant ${context.packageName} android.permission.WRITE_SECURE_SETTINGS"
++            context.getSystemService(android.content.ClipboardManager::class.java)
++                ?.setPrimaryClip(android.content.ClipData.newPlainText("adb", cmd))
++            android.widget.Toast.makeText(context, R.string.autostart_wss_copied, android.widget.Toast.LENGTH_SHORT).show()
++            true
++        }
++        refresh()
++    }
++
+     private fun setupLocalePreference() {
+         val localeTags = ShizukuLocales.LOCALES
+         val displayLocaleTags = ShizukuLocales.DISPLAY_LOCALES
+diff --git a/manager/src/main/jni/CMakeLists.txt b/manager/src/main/jni/CMakeLists.txt
+index 8965bda4..7399f72c 100644
+--- a/manager/src/main/jni/CMakeLists.txt
++++ b/manager/src/main/jni/CMakeLists.txt
+@@ -1,4 +1,4 @@
+-cmake_minimum_required(VERSION 3.31)
++cmake_minimum_required(VERSION 3.22)
+ 
+ project("shizuku")
+ 
+diff --git a/manager/src/main/res/values-de/strings.xml b/manager/src/main/res/values-de/strings.xml
+index cbe257ea..536133d7 100644
+--- a/manager/src/main/res/values-de/strings.xml
++++ b/manager/src/main/res/values-de/strings.xml
+@@ -61,8 +61,8 @@
+     <string name="settings_translation">An der Übersetzung mitarbeiten</string>
+     <string name="settings_translation_contributors">Zur Übersetzung beigetragen</string>
+     <string name="settings_translation_summary">Uns helfen, %s in Ihre Sprache zu übersetzen</string>
+-    <string name="settings_start_on_boot_summary">Bei gerooteten Geräten kann Shizuku beim Booten automatisch starten</string>
+-    <string name="settings_start_on_boot">Beim Hochfahren starten (Root)</string>
++    <string name="settings_start_on_boot_summary">Root: beim Hochfahren. Ohne Root (ab Android 13): automatisch in gemerkten WLANs und im ShizuKey-WLAN</string>
++    <string name="settings_start_on_boot">Beim Hochfahren starten</string>
+     <string name="settings_startup">Beim Starten</string>
+     <string name="settings_user_interface">Aussehen</string>
+     <string name="settings_language">Sprache</string>
+@@ -134,4 +134,33 @@
+     <string name="home_app_management_empty">Apps, die Shizuku angefordert oder deklariert haben, werden hier angezeigt.</string>
+     <string name="adb_pairing_tutorial_content_left_is_clickable">Bitte beachte, dass der linke Teil der \"Wireless debugging\"-Option anklickbar ist; wird es angetippt öffnet es eine neue Seite. Lediglich den Schalter auf der rechten Seite umzulegen ist falsch.</string>
+     <string name="dialog_adb_discovery_message_toggle_wireless_debugging">Bitte versuche \"Wireless debugging\" aus- und einzuschalten, falls es weiterhin sucht.</string>
+-</resources>
+\ No newline at end of file
++    <!-- hyperosfix4: WLAN-Autostart -->
++    <string name="autostart_category">Autostart über kabelloses Debugging</string>
++    <string name="autostart_hint">Ohne Root (ab Android 13) startet sich Shizuku nur in gemerkten WLANs und im WLAN eines ShizuKey. In anderen Netzen wird kabelloses Debugging nie eingeschaltet, Android fragt dort also nicht nach. Kabelloses Debugging einmal je Netz mit „In diesem Netzwerk immer zulassen“ bestätigen. HyperOS: Autostart erlauben und Akku-Sparmodus für Shizuku auf „Keine Einschränkungen“.</string>
++    <string name="autostart_shizukey">ShizuKey-WLAN erkennen</string>
++    <string name="autostart_shizukey_summary">Auch in einem Netz 192.168.4.x ohne Gateway starten (ShizuKey-Hardwareschlüssel)</string>
++    <string name="autostart_wifi_off">Kabelloses Debugging nach dem Start ausschalten</string>
++    <string name="autostart_wifi_off_summary">Shizuku läuft weiter. Verhindert, dass Android in anderen WLANs nachfragt; wird nur bei Bedarf in erlaubten WLANs wieder eingeschaltet</string>
++    <string name="autostart_add_current">Aktuelles WLAN merken</string>
++    <string name="autostart_add_current_none">Kein WLAN verbunden</string>
++    <string name="autostart_added">WLAN gemerkt</string>
++    <string name="autostart_known">Gemerkte WLANs</string>
++    <string name="autostart_known_empty">Noch keine – werden nach dem ersten erfolgreichen Start automatisch gelernt</string>
++    <string name="autostart_clear_question">Alle gemerkten WLANs vergessen?</string>
++    <string name="autostart_clear">Vergessen</string>
++    <string name="autostart_status">Letzter Startversuch</string>
++    <string name="autostart_status_none">Noch kein Versuch</string>
++    <string name="autostart_wss">Recht WRITE_SECURE_SETTINGS</string>
++    <string name="autostart_wss_granted">Erteilt (nötig für den Autostart ohne Root)</string>
++    <string name="autostart_wss_missing">Fehlt – tippen kopiert den adb-Befehl</string>
++    <string name="autostart_wss_copied">Befehl kopiert</string>
++    <string name="autostart_result_started">gestartet</string>
++    <string name="autostart_result_no_wifi">kein WLAN</string>
++    <string name="autostart_result_not_allowed">WLAN nicht erlaubt – nichts eingeschaltet</string>
++    <string name="autostart_result_refused">kabelloses Debugging von Android abgelehnt</string>
++    <string name="autostart_result_no_mdns">adb nicht gefunden (mDNS)</string>
++    <string name="autostart_result_connect_failed">Verbindung zu adb fehlgeschlagen – Koppeln nötig?</string>
++    <string name="autostart_result_not_reachable">Startbefehl gesendet, Dienst nicht erreichbar</string>
++    <string name="autostart_result_unsupported">nicht unterstützt</string>
++    <string name="autostart_result_error">Fehler</string>
++</resources>
+diff --git a/manager/src/main/res/values/strings.xml b/manager/src/main/res/values/strings.xml
+index 5e469e7d..9afb2e83 100644
+--- a/manager/src/main/res/values/strings.xml
++++ b/manager/src/main/res/values/strings.xml
+@@ -111,8 +111,8 @@ With %1$s, in any terminal app, you can connect to and interact with the shell r
+     <string name="settings_translation_contributors">Translation contributors</string>
+     <string name="settings_translation">Participate in translation</string>
+     <string name="settings_translation_summary">Help us translate %s into your language</string>
+-    <string name="settings_start_on_boot">Start on boot (root)</string>
+-    <string name="settings_start_on_boot_summary">For rooted devices, Shizuku is able to start automatically on boot</string>
++    <string name="settings_start_on_boot">Start on boot</string>
++    <string name="settings_start_on_boot_summary">Root: on boot. Without root (Android 13+): automatically in remembered Wi-Fi networks and ShizuKey Wi-Fi</string>
+     <string name="settings_use_system_color">Use system theme color</string>
+ 
+     <!-- About -->
+@@ -166,4 +166,34 @@ With %1$s, in any terminal app, you can connect to and interact with the shell r
+     <string name="dialog_requesting_legacy_message"><![CDATA[<b>%1$s</b> has modern Shizuku support, but it\'s requesting legacy Shizuku. This could because Shizuku is not running, please check in Shizuku app.<p>Legacy Shizuku has been deprecated since March 2019.]]></string>
+     <string name="dialog_requesting_legacy_button_open_shizuku">Open Shizuku</string>
+ 
++    <!-- hyperosfix4: WLAN-Autostart -->
++    <string name="autostart_category">Auto start via wireless debugging</string>
++    <string name="autostart_hint">Without root (Android 13+), Shizuku starts itself only in remembered Wi-Fi networks and in the Wi-Fi of a ShizuKey. In other networks wireless debugging is never switched on, so Android does not ask. Confirm wireless debugging once per network with \"Always allow on this network\". HyperOS: allow autostart and set battery saver to \"No restrictions\" for Shizuku.</string>
++    <string name="autostart_shizukey">Detect ShizuKey Wi-Fi</string>
++    <string name="autostart_shizukey_summary">Also start in a network 192.168.4.x without gateway (ShizuKey hardware key)</string>
++    <string name="autostart_wifi_off">Switch off wireless debugging after start</string>
++    <string name="autostart_wifi_off_summary">Shizuku keeps running. Prevents Android from asking in other Wi-Fi networks; switched on again only when needed in allowed networks</string>
++    <string name="autostart_add_current">Remember current Wi-Fi</string>
++    <string name="autostart_add_current_none">Not connected to Wi-Fi</string>
++    <string name="autostart_added">Wi-Fi remembered</string>
++    <string name="autostart_known">Remembered Wi-Fi networks</string>
++    <string name="autostart_known_empty">None yet – learned automatically after the first successful start</string>
++    <string name="autostart_clear_question">Forget all remembered Wi-Fi networks?</string>
++    <string name="autostart_clear">Forget</string>
++    <string name="autostart_status">Last start attempt</string>
++    <string name="autostart_status_none">No attempt yet</string>
++    <string name="autostart_wss">Permission WRITE_SECURE_SETTINGS</string>
++    <string name="autostart_wss_granted">Granted (required for auto start without root)</string>
++    <string name="autostart_wss_missing">Missing – tap to copy the adb command</string>
++    <string name="autostart_wss_copied">Command copied</string>
++    <string name="autostart_result_started">started</string>
++    <string name="autostart_result_no_wifi">no Wi-Fi</string>
++    <string name="autostart_result_not_allowed">Wi-Fi not allowed – nothing switched on</string>
++    <string name="autostart_result_refused">wireless debugging refused by Android</string>
++    <string name="autostart_result_no_mdns">adb not found (mDNS)</string>
++    <string name="autostart_result_connect_failed">connection to adb failed – pairing needed?</string>
++    <string name="autostart_result_not_reachable">start command sent, service not reachable</string>
++    <string name="autostart_result_unsupported">not supported</string>
++    <string name="autostart_result_error">error</string>
++
+ </resources>
+diff --git a/manager/src/main/res/xml/settings.xml b/manager/src/main/res/xml/settings.xml
+index 0138bd4e..674cc8b8 100644
+--- a/manager/src/main/res/xml/settings.xml
++++ b/manager/src/main/res/xml/settings.xml
+@@ -12,6 +12,45 @@
+ 
+     </PreferenceCategory>
+ 
++    <PreferenceCategory
++        android:key="autostart_wifi"
++        android:title="@string/autostart_category">
++
++        <Preference
++            style="?preferenceInformationStyle"
++            android:key="autostart_hint"
++            android:summary="@string/autostart_hint" />
++
++        <rikka.material.preference.MaterialSwitchPreference
++            android:defaultValue="true"
++            android:key="autostart_shizukey"
++            android:summary="@string/autostart_shizukey_summary"
++            android:title="@string/autostart_shizukey" />
++
++        <rikka.material.preference.MaterialSwitchPreference
++            android:defaultValue="true"
++            android:key="autostart_wifi_off"
++            android:summary="@string/autostart_wifi_off_summary"
++            android:title="@string/autostart_wifi_off" />
++
++        <Preference
++            android:key="autostart_add_current"
++            android:title="@string/autostart_add_current" />
++
++        <Preference
++            android:key="autostart_known"
++            android:title="@string/autostart_known" />
++
++        <Preference
++            android:key="autostart_status"
++            android:title="@string/autostart_status" />
++
++        <Preference
++            android:key="autostart_wss"
++            android:title="@string/autostart_wss" />
++
++    </PreferenceCategory>
++
+     <PreferenceCategory android:title="@string/settings_language">
+ 
+         <rikka.preference.SimpleMenuPreference
+diff --git a/manager/src/test/java/moe/shizuku/manager/autostart/NetworkPolicyTest.kt b/manager/src/test/java/moe/shizuku/manager/autostart/NetworkPolicyTest.kt
+new file mode 100644
+index 00000000..eb1610b2
+--- /dev/null
++++ b/manager/src/test/java/moe/shizuku/manager/autostart/NetworkPolicyTest.kt
+@@ -0,0 +1,74 @@
++package moe.shizuku.manager.autostart
++
++import moe.shizuku.manager.autostart.NetworkPolicy.Reason
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class NetworkPolicyTest {
++
++    private val home = WifiNetInfo(listOf("192.168.178.23/24"), hasDefaultRoute = true, gateway = "192.168.178.1")
++    private val homeFp = "192.168.178.0/24|gw=192.168.178.1"
++
++    @Test
++    fun fingerprintUsesSubnetAndGateway() {
++        assertEquals(homeFp, NetworkPolicy.fingerprint(home))
++        assertEquals("10.0.0.0/8|gw=-", NetworkPolicy.fingerprint(WifiNetInfo(listOf("10.1.2.3/8"), false, null)))
++    }
++
++    @Test
++    fun shizuKeyWithoutGatewayIsAllowed() {
++        val key = WifiNetInfo(listOf("192.168.4.2/24"), hasDefaultRoute = false, gateway = null)
++        assertTrue(NetworkPolicy.isShizuKey(key))
++        assertEquals(Reason.SHIZUKEY, NetworkPolicy.decide(key, emptySet(), shizuKeyDetection = true).reason)
++    }
++
++    @Test
++    fun shizuKeyDetectionCanBeSwitchedOff() {
++        val key = WifiNetInfo(listOf("192.168.4.2/24"), false, null)
++        assertFalse(NetworkPolicy.decide(key, emptySet(), shizuKeyDetection = false).allowed)
++    }
++
++    @Test
++    fun foreign192168_4WithGatewayIsNotShizuKey() {
++        val router = WifiNetInfo(listOf("192.168.4.57/24"), hasDefaultRoute = true, gateway = "192.168.4.1")
++        assertFalse(NetworkPolicy.isShizuKey(router))
++        assertEquals(Reason.NONE, NetworkPolicy.decide(router, emptySet(), true).reason)
++    }
++
++    @Test
++    fun otherSubnetWithoutGatewayIsNotShizuKey() {
++        assertFalse(NetworkPolicy.isShizuKey(WifiNetInfo(listOf("192.168.5.2/24"), false, null)))
++        assertFalse(NetworkPolicy.isShizuKey(WifiNetInfo(listOf("192.168.0.2/16"), false, null)))
++    }
++
++    @Test
++    fun knownNetworkIsAllowedUnknownIsNot() {
++        assertEquals(Reason.KNOWN, NetworkPolicy.decide(home, setOf(homeFp), true).reason)
++        val cafe = WifiNetInfo(listOf("10.20.0.77/22"), true, "10.20.0.1")
++        assertEquals(Reason.NONE, NetworkPolicy.decide(cafe, setOf(homeFp), true).reason)
++    }
++
++    @Test
++    fun sameSubnetOtherGatewayIsNotKnown() {
++        val other = WifiNetInfo(listOf("192.168.178.50/24"), true, "192.168.178.254")
++        assertFalse(NetworkPolicy.decide(other, setOf(homeFp), true).allowed)
++    }
++
++    @Test
++    fun ipv6OnlyHasNoFingerprintAndIsNotAllowed() {
++        val v6 = WifiNetInfo(emptyList(), hasDefaultRoute = true, gateway = null)
++        assertNull(NetworkPolicy.fingerprint(v6))
++        assertFalse(NetworkPolicy.decide(v6, setOf(homeFp), true).allowed)
++    }
++
++    @Test
++    fun invalidAddressesAreIgnored() {
++        assertNull(NetworkPolicy.parse("300.1.1.1/24"))
++        assertNull(NetworkPolicy.parse("1.2.3/24"))
++        assertNull(NetworkPolicy.parse("1.2.3.4/33"))
++        assertNull(NetworkPolicy.fingerprint(WifiNetInfo(listOf("kaputt"), true, "1.1.1.1")))
++    }
++}
