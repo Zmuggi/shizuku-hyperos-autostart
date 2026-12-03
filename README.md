@@ -8,9 +8,9 @@ Original project: [github.com/RikkaApps/Shizuku](https://github.com/RikkaApps/Sh
 
 | What | Where |
 |---|---|
-| 📖 Guide with all background | [XDA thread](https://xdaforums.com/t/DEIN-THREAD) |
+| 📖 Guide with all background | [XDA thread](https://xdaforums.com/t/guide-xiaomi-15t-pro-hyperos-3-android-17-shizuku-that-survives-reboots-no-more-5g-but-no-internet-and-a-few-more-fixes-no-root.4811338/) |
 | 🔑 ShizuKey – ESP32 key that starts Shizuku without a PC | [shizukey](https://github.com/Zmuggi/shizukey) |
-| 🤖 MacroDroid macros that use Shizuku | [macrodroid-hyperos](https://github.com/Zmuggi/macrodroid-hyperos) · [Reddit post](https://www.reddit.com/r/macrodroid/comments/DEIN-BEITRAG) |
+| 🤖 MacroDroid macros that use Shizuku | [macrodroid-hyperos](https://github.com/Zmuggi/macrodroid-hyperos) · Reddit post (link follows) |
 | ⬆️ Proposed upstream | [drafts/PULL_REQUEST.md](drafts/PULL_REQUEST.md) |
 
 > **Not an official Shizuku project.** This repository contains **patches and documentation only** –
@@ -76,4 +76,4 @@ UserService-Apps, Autostart nur einmal 3 s nach dem Booten, Nachfragen in fremde
 gemerkten WLANs und im ShizuKey-WLAN, kabelloses Debugging wird nach dem Start wieder ausgeschaltet.
 HyperOS-Hinweis: Per USB installierte Apps fehlen in „Hintergrund-Autostart“ → einmal über den normalen
 Installer aktualisieren. Dank an RikkaW und alle Shizuku-Mitwirkenden – Original: [RikkaApps/Shizuku](https://github.com/RikkaApps/Shizuku).
-Anleitung: [XDA](https://xdaforums.com/t/DEIN-THREAD) · ShizuKey: [shizukey](https://github.com/Zmuggi/shizukey) · Makros: [macrodroid-hyperos](https://github.com/Zmuggi/macrodroid-hyperos).
+Anleitung: [XDA](https://xdaforums.com/t/guide-xiaomi-15t-pro-hyperos-3-android-17-shizuku-that-survives-reboots-no-more-5g-but-no-internet-and-a-few-more-fixes-no-root.4811338/) · ShizuKey: [shizukey](https://github.com/Zmuggi/shizukey) · Makros: [macrodroid-hyperos](https://github.com/Zmuggi/macrodroid-hyperos).
